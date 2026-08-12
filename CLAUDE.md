@@ -47,7 +47,7 @@ The IT image registry is configurable via the `docker.registry.prefix` Maven pro
 
 ## Key dependencies
 
-- Keycloak 26.6.1 (provided)
+- Keycloak 26.7.1 (provided)
 - Jackson (transitive, via `keycloak-services`) for JSON
 - JDK `java.net.http.HttpClient` for outbound HTTP — no Apache HttpClient
 - Java 17 (Maven `<source>17</source><target>17</target>`)
@@ -59,7 +59,7 @@ GitLab CI; the canonical jobs:
 
 - **Build JAR** — `mvn clean install -DskipITs`, runs surefire unit tests, uploads JUnit XML.
 - **Integration tests** — runs in a `maven:3.9-eclipse-temurin-17` image with `registry.hpc.ut.ee/mirror/library/docker:27-dind` as a service (DinD with `--mtu=1400`). Mirrors the Waldur DinD pattern from `waldur-pipelines`. Runs `mvn verify -Dsurefire.skip=true` so only failsafe runs; uploads failsafe XML.
-- **Scan dependencies** — uses the shared `waldur-pipelines` `vulnerability-scan.yml` template with `osv-scanner`. Local override passes `--no-resolve` so the Maven extractor doesn't try to resolve our project's own artifact via deps.dev (it isn't on Maven Central).
+- **Scan dependencies** — uses the shared `waldur-pipelines` `vulnerability-scan.yml` template with `osv-scanner`. Local override passes `--no-resolve` so the Maven extractor doesn't try to resolve our project's own artifact via deps.dev (it isn't on Maven Central). The primary fix for findings here is bumping `<keycloak.version>`; `.osv-scanner.toml` suppresses only advisories with a written justification and a review date.
 - **Deploy latest JAR** — runs on `master` only, deploys with `-Drevision=latest`.
 - **Release artifact** — runs on tag, builds with `-Drevision=$CI_COMMIT_TAG`, creates a GitHub release on `waldur/waldur-keycloak-mapper`.
 
