@@ -8,6 +8,8 @@ import java.net.http.HttpResponse;
 import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManager;
@@ -27,6 +29,9 @@ final class WaldurHttpClient {
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(5);
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(15);
 
+    /** JDK HttpClients are thread-safe and pool connections, so one per TLS mode and connect timeout is shared. */
+    private static final Map<String, HttpClient> SHARED = new ConcurrentHashMap<>();
+
     private final HttpClient client;
     private final String token;
     private final Duration requestTimeout;
@@ -40,6 +45,19 @@ final class WaldurHttpClient {
         this.client = build(tlsValidationEnabled, connectTimeout);
         this.token = token;
         this.requestTimeout = requestTimeout;
+    }
+
+    /** Wrap a shared client (see {@link #sharedClient}); the wrapper itself is cheap to create per call. */
+    WaldurHttpClient(HttpClient client, String token, Duration requestTimeout) {
+        this.client = client;
+        this.token = token;
+        this.requestTimeout = requestTimeout;
+    }
+
+    /** The process-wide client for this TLS mode and connect timeout, built on first use. */
+    static HttpClient sharedClient(boolean tlsValidationEnabled, Duration connectTimeout) {
+        return SHARED.computeIfAbsent(tlsValidationEnabled + ":" + connectTimeout.toMillis(),
+                key -> build(tlsValidationEnabled, connectTimeout));
     }
 
     /** Convenience overload for callers that don't need to flip TLS validation. */
@@ -79,16 +97,22 @@ final class WaldurHttpClient {
     /**
      * GET the URL and return status and body whatever the status. Unlike {@link #get(String)}, transport
      * failures (timeouts, refused connections, TLS errors) are thrown, so a caller can tell an unreachable
-     * Waldur from an empty answer. Nothing is logged here: the URL may carry personal data.
+     * Waldur from an empty answer. Nothing is logged here: the URL may carry personal data, so an invalid
+     * URL is reported with a fixed message instead of the JDK's, which quotes it.
      */
     Response fetch(String url) throws IOException, InterruptedException {
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(url))
-                .timeout(requestTimeout)
-                .GET()
-                .setHeader("Authorization", "Token " + token)
-                .setHeader("Accept", "application/json")
-                .build();
+        HttpRequest request;
+        try {
+            request = HttpRequest.newBuilder()
+                    .uri(URI.create(url))
+                    .timeout(requestTimeout)
+                    .GET()
+                    .setHeader("Authorization", "Token " + token)
+                    .setHeader("Accept", "application/json")
+                    .build();
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("invalid Waldur request URL");
+        }
         HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
         return new Response(response.statusCode(), response.body());
     }

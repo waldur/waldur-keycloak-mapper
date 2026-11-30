@@ -27,6 +27,8 @@ import org.keycloak.services.ErrorResponseException;
 import jakarta.ws.rs.core.MultivaluedMap;
 import jakarta.ws.rs.core.Response;
 
+import java.io.IOException;
+import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -40,6 +42,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -68,12 +71,22 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
     static final String CLUSTER_GROUP_TEMPLATE_KEY = "template.waldur.cluster.group";
     static final String FAIL_ON_REFRESH_ERROR_KEY = "waldur.fail.on.refresh.error";
     static final String CACHE_MAX_AGE_KEY = "waldur.cache.max.age.seconds";
+    static final String ALLOW_INSECURE_KEY = "waldur.allow.insecure.connection";
+    static final String ON_REFUSED_KEY = "waldur.on.refused";
+
+    /** {@link #ON_REFUSED_KEY}: drop the Waldur groups on every request. */
+    static final String ON_REFUSED_FAIL_CLOSED = "fail_closed";
+    /** {@link #ON_REFUSED_KEY}: handle it like an outage (503 outside login, cached groups if any). */
+    static final String ON_REFUSED_FREEZE = "freeze";
+
+    /** Only environment variables with this prefix may hold the token, so the mapper cannot read arbitrary process secrets. */
+    static final String TOKEN_ENV_PREFIX = "WALDUR_";
 
     static final String DEFAULT_TOKEN_ENV = "WALDUR_MAPPER_TOKEN";
     static final String DEFAULT_IDP_ALIAS = "TARA";
     // Same defaults as the rancher-kc-crd site agent (group_name_template, cluster_group_name_template).
     static final String DEFAULT_PROJECT_GROUP_TEMPLATE = "c_${cluster_id}_${rp_uuid}_${role_name}";
-    static final String DEFAULT_CLUSTER_GROUP_TEMPLATE = "c_${cluster_id}_cluster_${role_name}";
+    static final String DEFAULT_CLUSTER_GROUP_TEMPLATE = "c_${cluster_id}_${resource_uuid}_cluster_${role_name}";
     static final String DEFAULT_CLAIM_NAME = "roles";
 
     static final String SCOPE_RESOURCE = "resource";
@@ -86,7 +99,7 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(5);
 
     /** Variables this mapper can fill from the Waldur response. */
-    static final Set<String> SUPPORTED_VARIABLES = Set.of("cluster_id", "rp_uuid", "rp_uuid_short", "role_name");
+    static final Set<String> SUPPORTED_VARIABLES = Set.of("cluster_id", "resource_uuid", "rp_uuid", "rp_uuid_short", "role_name");
 
     /**
      * Variables the agent fills but this endpoint does not return. A template using them cannot be
@@ -99,6 +112,9 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
     /** Python's {@code string.Template} pattern: {@code $$}, {@code $name}, {@code ${name}}, or a bare {@code $}. */
     private static final Pattern TEMPLATE_PATTERN = Pattern.compile(
             "\\$(?:(\\$)|([_a-zA-Z][_a-zA-Z0-9]*)|\\{([_a-zA-Z][_a-zA-Z0-9]*)\\}|())");
+
+    /** Waldur statuses that mean it refuses the mapper itself rather than being unavailable. */
+    static final Set<Integer> REFUSED_STATUSES = Set.of(401, 403, 404);
 
     private static final ObjectMapper JSON = new ObjectMapper();
 
@@ -120,31 +136,31 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
         configProperties.add(new ProviderConfigProperty(
                 TOKEN_ENV_KEY,
                 "Token environment variable",
-                "Name of the environment variable of the Keycloak process that holds the Waldur API token. The token itself is never stored in the mapper configuration.",
+                "Name of the environment variable of the Keycloak process that holds the Waldur API token. Must start with WALDUR_. The token itself is never stored in the mapper configuration.",
                 ProviderConfigProperty.STRING_TYPE,
                 DEFAULT_TOKEN_ENV));
         configProperties.add(new ProviderConfigProperty(
                 API_TLS_VALIDATE_KEY,
                 "TLS validation enabled",
-                "Validate the Waldur API server certificate. When disabled, both the certificate chain and hostname are accepted unconditionally — use only for testing or with self-signed certs.",
+                "Validate the Waldur API server certificate. Turning it off is refused unless \"Allow insecure Waldur connection\" is on.",
                 ProviderConfigProperty.BOOLEAN_TYPE,
                 true));
         configProperties.add(new ProviderConfigProperty(
                 IDP_ALIAS_KEY,
                 "Identity provider alias",
-                "Alias of the identity provider whose federated identity link holds the user's civil number. Falls back to the upper-cased username when the user has no such link.",
+                "Alias of the trusted identity provider whose federated identity link holds the user's civil number. A user without such a link gets no Waldur groups.",
                 ProviderConfigProperty.STRING_TYPE,
                 DEFAULT_IDP_ALIAS));
         configProperties.add(new ProviderConfigProperty(
                 PROJECT_GROUP_TEMPLATE_KEY,
                 "Project group template",
-                "Group name for a resource-project role. Variables: ${cluster_id}, ${rp_uuid}, ${rp_uuid_short}, ${role_name}. Must match the site agent's group_name_template.",
+                "Group name for a resource-project role. Variables: ${cluster_id}, ${resource_uuid}, ${rp_uuid}, ${rp_uuid_short}, ${role_name}. Must match the site agent's group_name_template.",
                 ProviderConfigProperty.STRING_TYPE,
                 DEFAULT_PROJECT_GROUP_TEMPLATE));
         configProperties.add(new ProviderConfigProperty(
                 CLUSTER_GROUP_TEMPLATE_KEY,
                 "Cluster group template",
-                "Group name for a resource (cluster) role. Variables: ${cluster_id}, ${role_name}. Must match the site agent's cluster_group_name_template.",
+                "Group name for a resource (cluster) role. Variables: ${cluster_id}, ${resource_uuid}, ${role_name}. Must match the site agent's cluster_group_name_template.",
                 ProviderConfigProperty.STRING_TYPE,
                 DEFAULT_CLUSTER_GROUP_TEMPLATE));
         configProperties.add(new ProviderConfigProperty(
@@ -160,6 +176,24 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
                 "Keep the last successful Waldur answer per user for this long and serve it when Waldur cannot be asked, at login and on refresh. A role revoked shortly before an outage keeps working until the entry expires; access granted during the outage is not visible. 0 disables the cache.",
                 ProviderConfigProperty.STRING_TYPE,
                 "0"));
+
+        ProviderConfigProperty onRefused = new ProviderConfigProperty(
+                ON_REFUSED_KEY,
+                "When Waldur refuses the mapper",
+                "What to do when Waldur answers 401, 403 or 404: the mapper token expired or was deactivated, the offering does not expose civil_number, or the offering UUID is wrong. "
+                        + "fail_closed: log an error and add no Waldur groups on any request, so Rancher removes Waldur-granted access and revokes keep working. "
+                        + "freeze: handle it like an outage (non-login requests fail with 503, cached groups are served), so users keep their access but revokes stop taking effect.",
+                ProviderConfigProperty.LIST_TYPE,
+                ON_REFUSED_FAIL_CLOSED);
+        onRefused.setOptions(List.of(ON_REFUSED_FAIL_CLOSED, ON_REFUSED_FREEZE));
+        configProperties.add(onRefused);
+
+        configProperties.add(new ProviderConfigProperty(
+                ALLOW_INSECURE_KEY,
+                "Allow insecure Waldur connection (development only)",
+                "Allow an http:// Waldur API URL or TLS validation turned off. Without it either is a configuration error and no request is sent.",
+                ProviderConfigProperty.BOOLEAN_TYPE,
+                false));
 
         OIDCAttributeMapperHelper.addTokenClaimNameConfig(configProperties);
         for (ProviderConfigProperty property : configProperties) {
@@ -177,12 +211,32 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
         }
     }
 
-    /** Per-request outcome cached on the KeycloakSession. {@code groups} is null when the lookup failed. */
-    record Lookup(List<String> groups, String error) {
+    /**
+     * Outcome of asking Waldur. {@code groups} is null when the lookup failed; {@code refused} marks a
+     * failure where Waldur refused the mapper itself (401/403/404) rather than being unavailable.
+     */
+    record Lookup(List<String> groups, String error, boolean refused) {
+        Lookup(List<String> groups, String error) {
+            this(groups, error, false);
+        }
+
         boolean failed() {
             return groups == null;
         }
     }
+
+    /** Sends one GET to Waldur. A seam so tests can answer without a server. */
+    interface Fetcher {
+        WaldurHttpClient.Response fetch(String url, String token, boolean tlsValidation)
+                throws IOException, InterruptedException;
+    }
+
+    private static final Fetcher HTTP_FETCHER = (url, token, tlsValidation) ->
+            new WaldurHttpClient(WaldurHttpClient.sharedClient(tlsValidation, CONNECT_TIMEOUT), token, REQUEST_TIMEOUT)
+                    .fetch(url);
+
+    Fetcher fetcher = HTTP_FETCHER;
+    Function<String, String> environment = System::getenv;
 
     /** Last successful answer kept in the cross-request store: groups and when Waldur gave them (epoch seconds). */
     record CachedAnswer(List<String> groups, long at) {}
@@ -195,7 +249,9 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
         /** Waldur failed, nothing cached; emit no Waldur groups. */
         NO_GROUPS,
         /** Waldur failed outside the interactive login, nothing cached; fail the request. */
-        FAIL
+        FAIL,
+        /** Waldur refused the mapper and the setting is fail closed; emit an empty Waldur group list. */
+        REFUSED
     }
 
     /**
@@ -221,6 +277,19 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
      */
     static Decision decide(Lookup lookup, CachedAnswer cached, long now, long maxAgeSeconds,
             boolean loginRequest, boolean failOnNonLoginError) {
+        return decide(lookup, cached, now, maxAgeSeconds, loginRequest, failOnNonLoginError, false);
+    }
+
+    /**
+     * As above, plus the refusal setting: when Waldur refused the mapper (401/403/404) and
+     * {@code freezeOnRefused} is off, the answer is {@link Outcome#REFUSED} on every request, with no
+     * cached groups, so access granted through Waldur ends. With it on, a refusal is handled like an outage.
+     */
+    static Decision decide(Lookup lookup, CachedAnswer cached, long now, long maxAgeSeconds,
+            boolean loginRequest, boolean failOnNonLoginError, boolean freezeOnRefused) {
+        if (lookup.failed() && lookup.refused() && !freezeOnRefused) {
+            return new Decision(Outcome.REFUSED, Collections.emptyList(), false, 0, lookup.error());
+        }
         boolean cacheEnabled = maxAgeSeconds > 0;
         CachedAnswer usable = null;
         long age = 0;
@@ -356,7 +425,8 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
      * it cannot: a required value is empty, the template uses a variable this endpoint cannot supply,
      * or the result exceeds Keycloak's group-name limit (where the agent raises).
      */
-    static String renderGroupName(String template, String clusterId, String roleName, String rpUuid) {
+    static String renderGroupName(String template, String clusterId, String roleName, String rpUuid,
+            String resourceUuid) {
         if (isEmpty(template) || isEmpty(clusterId) || isEmpty(roleName)) {
             return null;
         }
@@ -365,6 +435,7 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
         Map<String, String> values = new HashMap<>();
         values.put("cluster_id", clusterId);
         values.put("role_name", roleName);
+        values.put("resource_uuid", normalizeUuid(resourceUuid));
         values.put("rp_uuid", rp);
         values.put("rp_uuid_short", rpNoDashes.substring(0, Math.min(8, rpNoDashes.length())));
         for (String name : templateVariables(template)) {
@@ -415,7 +486,8 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
             } else {
                 continue;
             }
-            String name = renderGroupName(template, text(entry, "resource_backend_id"), text(entry, "role_name"), rpUuid);
+            String name = renderGroupName(template, text(entry, "resource_backend_id"), text(entry, "role_name"), rpUuid,
+                    text(entry, "resource_uuid"));
             if (name != null) {
                 groups.add(name);
             }
@@ -456,13 +528,44 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
         return value.substring(0, 4) + "…" + value.substring(value.length() - 2);
     }
 
-    /** The civil number: the federated identity's userId, else the upper-cased username, else null. */
-    static String resolveCivilCode(String federatedUserId, String username) {
-        if (!isEmpty(federatedUserId)) {
-            return federatedUserId;
+    /** A UUID as 32 lower-case hex characters, as the site agent renders it; empty when absent. */
+    static String normalizeUuid(String value) {
+        return value == null ? "" : value.replace("-", "").toLowerCase(Locale.ROOT);
+    }
+
+    /**
+     * Check the configuration before any request is sent, or return null when it is usable. The message
+     * never contains the token. Only {@code WALDUR_*} variables may hold the token, and plain HTTP or
+     * disabled TLS validation need the explicit development switch.
+     */
+    static String configError(Map<String, String> config) {
+        String waldurUrl = config.get(API_URL_KEY);
+        if (isEmpty(waldurUrl) || parseOfferingUuids(config.get(OFFERING_UUIDS_KEY)).isEmpty()) {
+            return "Waldur API URL or offering UUIDs not configured";
         }
-        if (!isEmpty(username)) {
-            return username.toUpperCase(Locale.ROOT);
+        String envName = valueOr(config.get(TOKEN_ENV_KEY), DEFAULT_TOKEN_ENV);
+        if (!envName.startsWith(TOKEN_ENV_PREFIX)) {
+            return "token environment variable name must start with " + TOKEN_ENV_PREFIX;
+        }
+        String scheme;
+        try {
+            URI uri = URI.create(waldurUrl.trim());
+            scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+            if (uri.getHost() == null) {
+                return "Waldur API URL has no host";
+            }
+        } catch (IllegalArgumentException e) {
+            return "Waldur API URL is not a valid URL";
+        }
+        if (!scheme.equals("https") && !scheme.equals("http")) {
+            return "Waldur API URL must use https";
+        }
+        boolean allowInsecure = parseBoolean(config.get(ALLOW_INSECURE_KEY), false);
+        if (scheme.equals("http") && !allowInsecure) {
+            return "Waldur API URL uses http; enable \"Allow insecure Waldur connection\" for development only";
+        }
+        if (!parseBoolean(config.get(API_TLS_VALIDATE_KEY), true) && !allowInsecure) {
+            return "TLS validation is off; enable \"Allow insecure Waldur connection\" for development only";
         }
         return null;
     }
@@ -519,13 +622,12 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
     private Decision resolve(Map<String, String> config, KeycloakSession session, RealmModel realm, UserModel user,
             String mapperKey) {
         String alias = valueOr(config.get(IDP_ALIAS_KEY), DEFAULT_IDP_ALIAS);
-        String federatedUserId = null;
+        // The civil number is trusted only from the configured identity provider's link: a username can
+        // be chosen or changed outside that provider, so it is never used as a fallback.
         FederatedIdentityModel link = session.users().getFederatedIdentity(realm, user, alias);
-        if (link != null) {
-            federatedUserId = link.getUserId();
-        }
-        String civilCode = resolveCivilCode(federatedUserId, user.getUsername());
-        if (civilCode == null) {
+        String civilCode = link == null ? null : link.getUserId();
+        if (isEmpty(civilCode)) {
+            LOGGER.debugf("User %s has no %s identity link, adding no Waldur groups", user.getId(), alias);
             return new Decision(Outcome.FRESH, Collections.emptyList(), false, 0, null);
         }
         String masked = maskCivilCode(civilCode);
@@ -550,7 +652,8 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
 
         long now = System.currentTimeMillis() / 1000;
         Decision decision = decide(lookup, cached, now, maxAge,
-                isLoginRequest(session), parseBoolean(config.get(FAIL_ON_REFRESH_ERROR_KEY), true));
+                isLoginRequest(session), parseBoolean(config.get(FAIL_ON_REFRESH_ERROR_KEY), true),
+                ON_REFUSED_FREEZE.equals(valueOr(config.get(ON_REFUSED_KEY), ON_REFUSED_FAIL_CLOSED)));
 
         if (decision.writeCache()) {
             try {
@@ -564,6 +667,8 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
                     decision.error(), masked, decision.cacheAgeSeconds(), decision.groups().size());
             case FAIL -> LOGGER.warnf("Waldur resource roles lookup failed for civil=%s outside login, failing the request: %s",
                     masked, decision.error());
+            case REFUSED -> LOGGER.errorf("Waldur refused the resource roles mapper (%s), adding no Waldur groups for civil=%s",
+                    decision.error(), masked);
             case NO_GROUPS -> LOGGER.warnf("Waldur resource roles lookup failed for civil=%s, adding no Waldur groups: %s",
                     masked, decision.error());
             default -> { }
@@ -573,21 +678,22 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
 
     private Lookup lookup(Map<String, String> config, String civilCode) {
 
-        String waldurUrl = config.get(API_URL_KEY);
-        List<String> offerings = parseOfferingUuids(config.get(OFFERING_UUIDS_KEY));
-        if (isEmpty(waldurUrl) || offerings.isEmpty()) {
-            return new Lookup(null, "Waldur API URL or offering UUIDs not configured");
+        String problem = configError(config);
+        if (problem != null) {
+            LOGGER.errorf("Waldur resource roles mapper misconfigured, no request sent: %s", problem);
+            return new Lookup(null, "configuration error: " + problem);
         }
+        String waldurUrl = config.get(API_URL_KEY).trim();
+        List<String> offerings = parseOfferingUuids(config.get(OFFERING_UUIDS_KEY));
         String envName = valueOr(config.get(TOKEN_ENV_KEY), DEFAULT_TOKEN_ENV);
-        String token = System.getenv(envName);
+        String token = environment.apply(envName);
         if (isEmpty(token)) {
             return new Lookup(null, "environment variable " + envName + " with the Waldur token is not set");
         }
 
         String projectTemplate = valueOr(config.get(PROJECT_GROUP_TEMPLATE_KEY), DEFAULT_PROJECT_GROUP_TEMPLATE);
         String clusterTemplate = valueOr(config.get(CLUSTER_GROUP_TEMPLATE_KEY), DEFAULT_CLUSTER_GROUP_TEMPLATE);
-        WaldurHttpClient client = new WaldurHttpClient(
-                token, parseBoolean(config.get(API_TLS_VALIDATE_KEY), true), CONNECT_TIMEOUT, REQUEST_TIMEOUT);
+        boolean tlsValidation = parseBoolean(config.get(API_TLS_VALIDATE_KEY), true);
         String masked = maskCivilCode(civilCode);
 
         List<String> groups = new ArrayList<>();
@@ -595,20 +701,25 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
             String url = buildUserResourceRolesUrl(waldurUrl, offering, civilCode);
             WaldurHttpClient.Response response;
             try {
-                response = client.fetch(url);
+                response = fetcher.fetch(url, token, tlsValidation);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 LOGGER.infof("Waldur user_resource_roles offering=%s civil=%s status=interrupted groups=0", offering, masked);
                 return new Lookup(null, "interrupted while asking offering " + offering);
+            } catch (IllegalArgumentException e) {
+                // Its message would carry the request URL, and with it the civil number.
+                LOGGER.infof("Waldur user_resource_roles offering=%s civil=%s status=invalid-url groups=0", offering, masked);
+                return new Lookup(null, "offering " + offering + ": invalid Waldur request URL");
             } catch (Exception e) {
+                // Only the exception type: transport messages may echo the request URL.
                 LOGGER.infof("Waldur user_resource_roles offering=%s civil=%s status=error groups=0", offering, masked);
-                return new Lookup(null, "offering " + offering + ": " + e.getClass().getSimpleName()
-                        + (e.getMessage() != null ? " " + e.getMessage() : ""));
+                return new Lookup(null, "offering " + offering + ": " + e.getClass().getSimpleName());
             }
             if (response.statusCode() != 200) {
                 LOGGER.infof("Waldur user_resource_roles offering=%s civil=%s status=%d groups=0",
                         offering, masked, response.statusCode());
-                return new Lookup(null, "offering " + offering + ": HTTP " + response.statusCode());
+                return new Lookup(null, "offering " + offering + ": HTTP " + response.statusCode(),
+                        REFUSED_STATUSES.contains(response.statusCode()));
             }
             List<String> offeringGroups;
             try {
@@ -728,6 +839,8 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
         config.put(CLUSTER_GROUP_TEMPLATE_KEY, DEFAULT_CLUSTER_GROUP_TEMPLATE);
         config.put(FAIL_ON_REFRESH_ERROR_KEY, "true");
         config.put(CACHE_MAX_AGE_KEY, "0");
+        config.put(ON_REFUSED_KEY, ON_REFUSED_FAIL_CLOSED);
+        config.put(ALLOW_INSECURE_KEY, "false");
         config.put(OIDCAttributeMapperHelper.TOKEN_CLAIM_NAME, claimName);
         config.put(OIDCAttributeMapperHelper.INCLUDE_IN_ACCESS_TOKEN, Boolean.toString(accessToken));
         config.put(OIDCAttributeMapperHelper.INCLUDE_IN_ID_TOKEN, Boolean.toString(idToken));

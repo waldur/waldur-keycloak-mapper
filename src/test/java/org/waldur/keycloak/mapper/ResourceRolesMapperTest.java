@@ -17,6 +17,7 @@ class ResourceRolesMapperTest {
 
     private static final String BASE_URL = "https://waldur.example.com/api/";
     private static final String RP_UUID = "3f2a9c1e7b6d4e0f8a1b2c3d4e5f6a7b";
+    private static final String RESOURCE_UUID = "9b1e0c2d3f4a4b5c8d6e7f8091a2b3c4";
 
     @Test
     void buildsUserResourceRolesUrl() {
@@ -45,50 +46,70 @@ class ResourceRolesMapperTest {
     void projectTemplateMatchesAgent() {
         assertEquals("c_c-m-glwxdksp_3f2a9c1e7b6d4e0f8a1b2c3d4e5f6a7b_project_member",
                 WaldurOIDCResourceRolesMapper.renderGroupName(
-                        DEFAULT_PROJECT_GROUP_TEMPLATE, "c-m-glwxdksp", "project_member", RP_UUID));
+                        DEFAULT_PROJECT_GROUP_TEMPLATE, "c-m-glwxdksp", "project_member", RP_UUID, RESOURCE_UUID));
     }
 
     @Test
     void clusterTemplateMatchesAgent_noLowercasing() {
-        assertEquals("c_c-m-glwxdksp_cluster_Cluster Admin",
+        assertEquals("c_c-m-glwxdksp_" + RESOURCE_UUID + "_cluster_Cluster Admin",
                 WaldurOIDCResourceRolesMapper.renderGroupName(
-                        DEFAULT_CLUSTER_GROUP_TEMPLATE, "c-m-glwxdksp", "Cluster Admin", ""));
+                        DEFAULT_CLUSTER_GROUP_TEMPLATE, "c-m-glwxdksp", "Cluster Admin", "", RESOURCE_UUID));
+    }
+
+    @Test
+    void clusterTemplateDefaultMatchesAgentDefault() {
+        assertEquals("c_${cluster_id}_${resource_uuid}_cluster_${role_name}", DEFAULT_CLUSTER_GROUP_TEMPLATE);
+        assertEquals("c_${cluster_id}_${rp_uuid}_${role_name}", DEFAULT_PROJECT_GROUP_TEMPLATE);
+    }
+
+    @Test
+    void resourceUuidIsRenderedAs32Hex() {
+        String dashed = "9B1E0C2D-3F4A-4B5C-8D6E-7F8091A2B3C4";
+        assertEquals("c_c-1_" + RESOURCE_UUID + "_cluster_admin",
+                WaldurOIDCResourceRolesMapper.renderGroupName(DEFAULT_CLUSTER_GROUP_TEMPLATE, "c-1", "admin", "", dashed));
+        // The old agent default without the resource UUID still renders.
+        assertEquals("c_c-1_cluster_admin",
+                WaldurOIDCResourceRolesMapper.renderGroupName("c_${cluster_id}_cluster_${role_name}", "c-1", "admin", "", null));
+        // A template that needs the resource UUID skips entries without it.
+        assertNull(WaldurOIDCResourceRolesMapper.renderGroupName(DEFAULT_CLUSTER_GROUP_TEMPLATE, "c-1", "admin", "", null));
     }
 
     @Test
     void safeSubstituteSemanticsMatchAgent() {
         assertEquals("C-ABC-3f2a9c1e/Owner $x ${unknown} $ end",
                 WaldurOIDCResourceRolesMapper.renderGroupName(
-                        "$cluster_id-${rp_uuid_short}/$role_name $$x ${unknown} $ end", "C-ABC", "Owner", RP_UUID));
+                        "$cluster_id-${rp_uuid_short}/$role_name $$x ${unknown} $ end", "C-ABC", "Owner", RP_UUID, RESOURCE_UUID));
     }
 
     @Test
     void skipsWhenRequiredVariableEmptyOrUnsupported() {
-        assertNull(WaldurOIDCResourceRolesMapper.renderGroupName(DEFAULT_PROJECT_GROUP_TEMPLATE, "c-1", "admin", ""));
-        assertNull(WaldurOIDCResourceRolesMapper.renderGroupName(DEFAULT_CLUSTER_GROUP_TEMPLATE, "", "admin", ""));
-        assertNull(WaldurOIDCResourceRolesMapper.renderGroupName(DEFAULT_CLUSTER_GROUP_TEMPLATE, "c-1", null, ""));
+        assertNull(WaldurOIDCResourceRolesMapper.renderGroupName(DEFAULT_PROJECT_GROUP_TEMPLATE, "c-1", "admin", "", RESOURCE_UUID));
+        assertNull(WaldurOIDCResourceRolesMapper.renderGroupName(DEFAULT_CLUSTER_GROUP_TEMPLATE, "", "admin", "", RESOURCE_UUID));
+        assertNull(WaldurOIDCResourceRolesMapper.renderGroupName(DEFAULT_CLUSTER_GROUP_TEMPLATE, "c-1", null, "", RESOURCE_UUID));
         assertNull(WaldurOIDCResourceRolesMapper.renderGroupName(
-                "c_${cluster_id}_${customer_slug}_${role_name}", "c-1", "admin", RP_UUID));
+                "c_${cluster_id}_${customer_slug}_${role_name}", "c-1", "admin", RP_UUID, RESOURCE_UUID));
         assertNull(WaldurOIDCResourceRolesMapper.renderGroupName(
-                "${cluster_id}_${role_name}", "c-1", "x".repeat(260), ""));
+                "${cluster_id}_${role_name}", "c-1", "x".repeat(260), "", RESOURCE_UUID));
     }
 
     @Test
     void jsonToGroups_skipsIncompleteEntries() throws Exception {
         String body = "["
-                + "{\"scope_type\":\"resource\",\"role_name\":\"admin\",\"resource_uuid\":\"aa\","
+                + "{\"scope_type\":\"resource\",\"role_name\":\"admin\",\"resource_uuid\":\"" + RESOURCE_UUID + "\","
                 + "\"resource_backend_id\":\"c-m-1\",\"resource_project_uuid\":null,\"resource_project_backend_id\":null},"
-                + "{\"scope_type\":\"resource_project\",\"role_name\":\"member\",\"resource_uuid\":\"aa\","
+                + "{\"scope_type\":\"resource_project\",\"role_name\":\"member\",\"resource_uuid\":\"" + RESOURCE_UUID + "\","
                 + "\"resource_backend_id\":\"c-m-1\",\"resource_project_uuid\":\"" + RP_UUID + "\",\"resource_project_backend_id\":\"p-1\"},"
                 // resource_project without an RP uuid
                 + "{\"scope_type\":\"resource_project\",\"role_name\":\"member\",\"resource_backend_id\":\"c-m-1\",\"resource_project_uuid\":null},"
                 // resource without a backend id (cluster not provisioned yet)
-                + "{\"scope_type\":\"resource\",\"role_name\":\"admin\",\"resource_backend_id\":\"\"},"
+                + "{\"scope_type\":\"resource\",\"role_name\":\"admin\",\"resource_uuid\":\"" + RESOURCE_UUID + "\",\"resource_backend_id\":\"\"},"
+                // resource without a resource UUID, which the default cluster template needs
+                + "{\"scope_type\":\"resource\",\"role_name\":\"admin\",\"resource_backend_id\":\"c-m-1\"},"
                 // unknown scope
                 + "{\"scope_type\":\"customer\",\"role_name\":\"owner\",\"resource_backend_id\":\"c-m-1\"}"
                 + "]";
         assertEquals(
-                List.of("c_c-m-1_cluster_admin", "c_c-m-1_" + RP_UUID + "_member"),
+                List.of("c_c-m-1_" + RESOURCE_UUID + "_cluster_admin", "c_c-m-1_" + RP_UUID + "_member"),
                 WaldurOIDCResourceRolesMapper.groupsFromJson(body, DEFAULT_PROJECT_GROUP_TEMPLATE, DEFAULT_CLUSTER_GROUP_TEMPLATE));
     }
 
@@ -131,12 +152,5 @@ class ResourceRolesMapperTest {
         assertEquals("EE38…01", WaldurOIDCResourceRolesMapper.maskCivilCode("EE38001010001"));
         assertEquals("…", WaldurOIDCResourceRolesMapper.maskCivilCode("EE3800"));
         assertEquals("", WaldurOIDCResourceRolesMapper.maskCivilCode(null));
-    }
-
-    @Test
-    void resolvesCivilCode() {
-        assertEquals("EE38001010001", WaldurOIDCResourceRolesMapper.resolveCivilCode("EE38001010001", "alice"));
-        assertEquals("EE38001010001", WaldurOIDCResourceRolesMapper.resolveCivilCode(null, "ee38001010001"));
-        assertNull(WaldurOIDCResourceRolesMapper.resolveCivilCode(null, ""));
     }
 }

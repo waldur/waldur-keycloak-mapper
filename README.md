@@ -78,7 +78,7 @@ Aggregates the user's Waldur permissions at customer or project scope and emits 
 
 At token time, asks Waldur which resource (cluster) and resource-project roles the user holds in one or more offerings, renders each into a group name, and merges the names into a list claim on the ID token, access token, and userinfo response. Nothing in Keycloak is mutated: the groups exist only in the issued tokens.
 
-The user is identified by civil number: the `userId` of their federated identity link for the configured identity provider (`TARA` by default), or, when there is no such link, their username in upper case. A user with neither gets no Waldur groups.
+The user is identified by civil number, taken only from the `userId` of their federated identity link for the configured, trusted identity provider (`TARA` by default). A user without that link gets no Waldur groups and no request is sent (logged at DEBUG). The username is never used: it can be set outside the trusted provider, so treating it as a civil number would let anyone with a matching username inherit someone else's roles.
 
 For each offering it calls
 
@@ -95,23 +95,28 @@ and concatenates the results. `resource` entries are rendered with the cluster g
 | -------------------------- | -------------------------------- | ------------------------------------------ | ----------- |
 | Waldur API URL             | `url.waldur.api.value`           |                                            | Base URL with trailing slash. |
 | Waldur Offering UUIDs      | `uuids.waldur.offerings.value`   |                                            | Comma-separated; each offering is queried and the groups concatenated. |
-| Token environment variable | `token.waldur.env.value`         | `WALDUR_MAPPER_TOKEN`                      | Name of the environment variable of the Keycloak process holding the Waldur API token. |
-| TLS validation enabled     | `tls.waldur.validate`            | on                                         | When off, disables both hostname and certificate-chain verification. |
+| Token environment variable | `token.waldur.env.value`         | `WALDUR_MAPPER_TOKEN`                      | Name of the environment variable of the Keycloak process holding the Waldur API token. Must start with `WALDUR_`. |
+| TLS validation enabled     | `tls.waldur.validate`            | on                                         | When off, disables both hostname and certificate-chain verification. Refused unless insecure connections are allowed. |
 | Identity provider alias    | `idp.alias.value`                | `TARA`                                     | Identity provider whose federated identity link holds the civil number. |
 | Project group template     | `template.waldur.project.group`  | `c_${cluster_id}_${rp_uuid}_${role_name}`  | Group name for a resource-project role. |
-| Cluster group template     | `template.waldur.cluster.group`  | `c_${cluster_id}_cluster_${role_name}`     | Group name for a resource (cluster) role. |
+| Cluster group template     | `template.waldur.cluster.group`  | `c_${cluster_id}_${resource_uuid}_cluster_${role_name}` | Group name for a resource (cluster) role. |
 | Fail on non-login error    | `waldur.fail.on.refresh.error`   | on                                         | See *Failure semantics* below. The key keeps its old name for compatibility. |
 | Cache max age (seconds)    | `waldur.cache.max.age.seconds`   | `0` (disabled)                             | Keep the last successful answer per user this long and serve it while Waldur is unreachable. See *Last-known answer cache*. |
+| When Waldur refuses the mapper | `waldur.on.refused`          | `fail_closed`                              | `fail_closed` or `freeze`. See *When Waldur refuses the mapper* below. |
+| Allow insecure Waldur connection (development only) | `waldur.allow.insecure.connection` | off       | Allows an `http://` API URL or TLS validation turned off. Without it either is a configuration error. |
 | Token Claim Name           | `claim.name`                     | `roles`                                    | Claim to merge the group names into. |
 | Add to ID token / access token / userinfo / … | standard | | Standard Keycloak include-in-token switches. |
 
-**The token is never stored in the mapper configuration.** It is read from the environment variable named above at token time, so set it on the Keycloak process (e.g. `WALDUR_MAPPER_TOKEN` in the container environment). An unset variable counts as a Waldur error.
+**The token is never stored in the mapper configuration.** It is read from the environment variable named above at token time, so set it on the Keycloak process (e.g. `WALDUR_MAPPER_TOKEN` in the container environment). Only names starting with `WALDUR_` are accepted, so a mapper configuration cannot point at another secret of the Keycloak process; any other name is a configuration error and no request is sent. An unset variable counts as a Waldur error.
+
+**Transport.** The API URL must use `https://` with TLS validation on. An `http://` URL or validation turned off is a configuration error, and no request is sent, unless *Allow insecure Waldur connection (development only)* is on. A configuration error is logged at ERROR and otherwise handled like an outage (see *Failure semantics*), so it shows up at once as failing refreshes.
 
 **Templates** use Python `string.Template` syntax and render byte-identically to the `rancher-kc-crd` site agent's `group_name_template` and `cluster_group_name_template`; keep the two in sync. Variables:
 
 | Variable           | Value |
 | ------------------ | ----- |
 | `${cluster_id}`    | `resource_backend_id` (the Rancher cluster ID). |
+| `${resource_uuid}` | `resource_uuid` (the Waldur resource, i.e. the cluster), 32 lower-case hex characters. |
 | `${rp_uuid}`       | `resource_project_uuid`, 32 hex characters. |
 | `${rp_uuid_short}` | First 8 hex characters of `rp_uuid`. |
 | `${role_name}`     | Waldur role name, case preserved (no lowercasing, as in the agent). |
@@ -120,11 +125,18 @@ An entry is skipped when a variable its template uses is empty (e.g. a cluster w
 
 **Rancher.** Rancher's Keycloak OIDC provider turns every entry of a top-level `roles` claim (in the ID token, access token, or userinfo, with userinfo winning) into a `keycloakoidc_group://<name>` principal. Keep the claim name `roles` and enable the mapper for the ID token, access token, and userinfo. Existing values of the claim are kept; Waldur groups are appended and duplicates removed. When the lookup succeeds with no roles, the claim is still written (possibly as an empty list), so a user who lost every role loses the groups too.
 
-**Failure semantics.** A 403/404/5xx answer, a timeout (2 s connect, 5 s request), a non-list body, or a missing token is an error; an unknown civil number (`[]`) is not.
+**Failure semantics.** A 5xx or other unexpected answer, a timeout (2 s connect, 5 s request), a connection error, a non-list body, a missing token or a configuration error is an outage; an unknown civil number (`[]`) is not an error. A 401, 403 or 404 is a refusal and follows *When Waldur refuses the mapper* below (with `freeze`, it is handled as an outage too). Error messages and logs never contain the request URL, since it carries the civil number; it is masked (`EE38…01`) where it appears.
 
 - If the last-known answer cache is on and holds an entry for the user, its groups are served instead for every kind of request, and nothing fails (see below).
 - Otherwise, with *Fail on non-login error* on, every request except the interactive login fails with HTTP 503 `temporarily_unavailable`: `refresh_token` grants, userinfo calls (`…/protocol/openid-connect/userinfo`, GET or POST), and any other grant or unrecognised request. Only an `authorization_code` grant, or a token issued directly from the browser flow (authorization endpoint or `login-actions`), counts as login. Rancher refetches groups either through a refresh grant or, while its stored access token is still valid, by calling userinfo with it alone; userinfo claims override the token's, so answering userinfo without the Waldur groups would drop the user's access. When the request fails instead, Rancher keeps the last-known groups.
 - In every other case (the interactive login, or the switch off) the mapper logs a warning and adds no Waldur groups; the rest of the token is issued normally.
+
+**When Waldur refuses the mapper.** A 401, 403 or 404 means Waldur rejects the mapper itself rather than being down: the mapper token expired or its user was deactivated, the offering does not expose `civil_number`, or the offering UUID is wrong. Waldur will not recover from this on its own, so the choice is between keeping access and keeping revokes working:
+
+| Value | Behaviour | Trade-off |
+| ----- | --------- | --------- |
+| `fail_closed` (default) | Log an ERROR and add no Waldur groups on every request, ignoring the cache. The claim is written without them. | Rancher removes Waldur-granted access at the next refresh, so everyone loses it until the mapper is fixed, but a revoke can never be held open by a broken token. |
+| `freeze` | Handle it like an outage: non-login requests fail with 503 and cached groups are served. | Users keep their last-known access, but no change made in Waldur, revokes included, takes effect until the mapper is fixed. Logged only as a failed lookup, so watch the logs. |
 
 **Last-known answer cache.** With `Cache max age (seconds)` above 0, every successful Waldur answer is kept per realm, user and mapper (key `waldur-resource-roles:<realmId>:<userId>:<mapperId>`, value: the group list and the time of the answer) with a lifespan of the max age. An empty answer is stored too, so a revoke followed by an outage does not bring access back. To avoid a write per token, an entry is rewritten only when the groups changed or it is older than a quarter of the max age. When Waldur cannot be asked and an entry exists, its groups are served and an INFO line records the masked civil number and the entry's age.
 
