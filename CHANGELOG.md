@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.5.0 - 2026-12-01
+
+### Highlights
+
+This release adds a fourth mapper, `WaldurOIDCResourceRolesMapper`. It turns a user's Waldur resource roles into Rancher group names in a `roles` claim. It is built to keep working when Waldur does not: it can serve the last known answer during a Waldur outage, and it fails closed when Waldur refuses the request or the mapper is misconfigured. Civil numbers come only from the trusted IdP link, and insecure connections to Waldur are rejected by default.
+
+### What's New
+
+- New resource roles mapper that asks Waldur for each user's resource roles and adds the matching Rancher group names to a list claim (waldur/waldur-mastermind#1424).
+- Optional cache that keeps the last successful Waldur answer in Keycloak and serves it while Waldur is unreachable (waldur/waldur-mastermind#1424).
+- New "When Waldur refuses the mapper" setting for 401/403/404 responses: `fail_closed` (the default) removes the Waldur groups everywhere, and `freeze` treats the refusal as an outage (waldur/waldur-mastermind#1424).
+
+### Improvements
+
+- If Waldur is unreachable and nothing is cached, userinfo requests now fail as well as token requests, so Rancher keeps its last-known groups instead of getting an empty list (waldur/waldur-mastermind#1424).
+
+### Security
+
+- The civil number is taken only from the configured IdP's federated identity link, and the fallback to the username has been removed (waldur/waldur-mastermind#1424).
+- Only `WALDUR_*` environment variables are accepted for the Waldur token (waldur/waldur-mastermind#1424).
+- `http://` URLs and disabled TLS validation are rejected unless the new "Allow insecure Waldur connection (development only)" switch is on (waldur/waldur-mastermind#1424).
+- A misconfigured mapper now always fails closed, whatever "When Waldur refuses the mapper" is set to (waldur/waldur-mastermind#1424).
+- The request URL, which contains the civil number, is kept out of logs and error messages (waldur/waldur-mastermind#1424).
+
+### Statistics
+
+> 5 commits, 9 files changed (+1758/−12 lines)
+
+---
+
 ## 1.4.1 - 2026-11-30
 
 ### Highlights
