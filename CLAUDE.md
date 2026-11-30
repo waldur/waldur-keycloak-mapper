@@ -47,7 +47,7 @@ The IT image registry is configurable via the `docker.registry.prefix` Maven pro
 
 ## Key dependencies
 
-- Keycloak 26.7.1 (provided)
+- Keycloak 26.7.5 (provided)
 - Jackson (transitive, via `keycloak-services`) for JSON
 - JDK `java.net.http.HttpClient` for outbound HTTP — no Apache HttpClient
 - Java 17 (Maven `<source>17</source><target>17</target>`)

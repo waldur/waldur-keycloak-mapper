@@ -2,18 +2,3 @@
 # See https://google.github.io/osv-scanner/configuration/
 #
 # Only add entries here with a concrete justification and a review date.
-
-[[IgnoredVulns]]
-id = "GHSA-794g-x443-36f7"   # CVE-2026-2092 — SAML broker encrypted-assertion validation
-ignoreUntil = 2027-02-12
-reason = """
-False positive against keycloak-services 26.7.x: the OSV record's 26.5.0 range has no
-`fixed` event, so every version >= 26.5.0 is flagged, while the same record's
-last_known_affected_version_range is `< 26.5.5`. We are on 26.7.1, i.e. already patched.
-
-Independently non-applicable: the advisory is in the SAML identity-brokering endpoint of
-keycloak-services, which is a `provided` dependency supplied by the Keycloak runtime and
-is not bundled into our shaded JAR — patching it is the operator's Keycloak upgrade.
-
-Re-check when the OSV range gains a `fixed` event.
-"""
