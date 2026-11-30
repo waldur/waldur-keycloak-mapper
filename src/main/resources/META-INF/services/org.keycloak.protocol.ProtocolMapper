@@ -1,3 +1,4 @@
 org.waldur.keycloak.mapper.WaldurOIDCOfferingUserUsernameMapper
 org.waldur.keycloak.mapper.WaldurOIDCOfferingAccessMapper
 org.waldur.keycloak.mapper.WaldurOIDCMinIOMapper
+org.waldur.keycloak.mapper.WaldurOIDCResourceRolesMapper
