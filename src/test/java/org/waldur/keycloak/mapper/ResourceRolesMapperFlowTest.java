@@ -39,6 +39,8 @@ import static org.waldur.keycloak.mapper.WaldurOIDCResourceRolesMapper.ALLOW_INS
 import static org.waldur.keycloak.mapper.WaldurOIDCResourceRolesMapper.API_TLS_VALIDATE_KEY;
 import static org.waldur.keycloak.mapper.WaldurOIDCResourceRolesMapper.API_URL_KEY;
 import static org.waldur.keycloak.mapper.WaldurOIDCResourceRolesMapper.CACHE_MAX_AGE_KEY;
+import static org.waldur.keycloak.mapper.WaldurOIDCResourceRolesMapper.OFFERING_UUIDS_KEY;
+import static org.waldur.keycloak.mapper.WaldurOIDCResourceRolesMapper.ON_REFUSED_FAIL_CLOSED;
 import static org.waldur.keycloak.mapper.WaldurOIDCResourceRolesMapper.ON_REFUSED_FREEZE;
 import static org.waldur.keycloak.mapper.WaldurOIDCResourceRolesMapper.ON_REFUSED_KEY;
 import static org.waldur.keycloak.mapper.WaldurOIDCResourceRolesMapper.TOKEN_ENV_KEY;
@@ -283,23 +285,68 @@ class ResourceRolesMapperFlowTest {
         config.put(TOKEN_ENV_KEY, "KEYCLOAK_ADMIN_PASSWORD");
         mapper.environment = name -> "leaked";
         assertNotNull(configError(config));
-        assertThrows(ErrorResponseException.class, () -> run(refresh()));
-        assertTrue(requestedUrls.isEmpty());
+        assertFailsClosed();
 
         config.put(TOKEN_ENV_KEY, "WALDUR_OTHER_TOKEN");
         assertNull(configError(config));
+    }
+
+    /**
+     * A misconfiguration fails closed: no request, no 503, no cached groups, on every kind of request and
+     * in both refusal modes. The cache is primed first with a working configuration to prove it is ignored.
+     */
+    private void assertFailsClosed() {
+        Map<String, String> broken = new HashMap<>(config);
+        Function<String, String> brokenEnv = mapper.environment;
+        config.put(TOKEN_ENV_KEY, "WALDUR_MAPPER_TOKEN");
+        config.put(API_URL_KEY, "https://waldur.example.com/api/");
+        config.put(OFFERING_UUIDS_KEY, "off-1");
+        config.put(API_TLS_VALIDATE_KEY, "true");
+        config.put(CACHE_MAX_AGE_KEY, "3600");
+        mapper.environment = name -> name.equals("WALDUR_MAPPER_TOKEN") ? "secret" : null;
+        run(login());
+        requestedUrls.clear();
+
+        for (String mode : List.of(ON_REFUSED_FAIL_CLOSED, ON_REFUSED_FREEZE)) {
+            config.clear();
+            config.putAll(broken);
+            config.put(CACHE_MAX_AGE_KEY, "3600");
+            config.put(ON_REFUSED_KEY, mode);
+            mapper.environment = brokenEnv;
+            for (KeycloakSession session : List.of(login(), refresh(), session(USERINFO_PATH, null, CIVIL))) {
+                assertEquals(List.of("existing"), run(session).getOtherClaims().get("roles"), mode);
+            }
+        }
+        assertTrue(requestedUrls.isEmpty());
+        config.clear();
+        config.putAll(broken);
+    }
+
+    @Test
+    void unsetToken_failsClosed() {
+        mapper.environment = name -> null;
+        assertFailsClosed();
+    }
+
+    @Test
+    void missingUrlOrOfferings_failClosed() {
+        config.put(OFFERING_UUIDS_KEY, "");
+        assertFailsClosed();
+        config.put(OFFERING_UUIDS_KEY, "off-1");
+        config.put(API_URL_KEY, "");
+        assertFailsClosed();
     }
 
     @Test
     void insecureTransport_refusedUnlessAllowed() {
         config.put(API_URL_KEY, "http://waldur.local/api/");
         assertNotNull(configError(config));
-        assertEquals(List.of("existing"), run(login()).getOtherClaims().get("roles"));
-        assertTrue(requestedUrls.isEmpty());
+        assertFailsClosed();
 
         config.put(API_URL_KEY, "https://waldur.example.com/api/");
         config.put(API_TLS_VALIDATE_KEY, "false");
         assertNotNull(configError(config));
+        assertFailsClosed();
 
         config.put(ALLOW_INSECURE_KEY, "true");
         assertNull(configError(config));

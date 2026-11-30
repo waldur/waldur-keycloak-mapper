@@ -213,11 +213,20 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
 
     /**
      * Outcome of asking Waldur. {@code groups} is null when the lookup failed; {@code refused} marks a
-     * failure where Waldur refused the mapper itself (401/403/404) rather than being unavailable.
+     * failure where Waldur refused the mapper itself (401/403/404) rather than being unavailable;
+     * {@code misconfigured} one where the mapper's own configuration is unusable and no request was sent.
      */
-    record Lookup(List<String> groups, String error, boolean refused) {
+    record Lookup(List<String> groups, String error, boolean refused, boolean misconfigured) {
         Lookup(List<String> groups, String error) {
-            this(groups, error, false);
+            this(groups, error, false, false);
+        }
+
+        Lookup(List<String> groups, String error, boolean refused) {
+            this(groups, error, refused, false);
+        }
+
+        static Lookup misconfiguration(String error) {
+            return new Lookup(null, "configuration error: " + error, false, true);
         }
 
         boolean failed() {
@@ -284,10 +293,12 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
      * As above, plus the refusal setting: when Waldur refused the mapper (401/403/404) and
      * {@code freezeOnRefused} is off, the answer is {@link Outcome#REFUSED} on every request, with no
      * cached groups, so access granted through Waldur ends. With it on, a refusal is handled like an outage.
+     * A misconfiguration always fails closed the same way, whatever {@code freezeOnRefused} says: it will
+     * not heal by itself, and serving stale groups or 503s would hide it while revokes stop working.
      */
     static Decision decide(Lookup lookup, CachedAnswer cached, long now, long maxAgeSeconds,
             boolean loginRequest, boolean failOnNonLoginError, boolean freezeOnRefused) {
-        if (lookup.failed() && lookup.refused() && !freezeOnRefused) {
+        if (lookup.failed() && (lookup.misconfigured() || (lookup.refused() && !freezeOnRefused))) {
             return new Decision(Outcome.REFUSED, Collections.emptyList(), false, 0, lookup.error());
         }
         boolean cacheEnabled = maxAgeSeconds > 0;
@@ -667,7 +678,7 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
                     decision.error(), masked, decision.cacheAgeSeconds(), decision.groups().size());
             case FAIL -> LOGGER.warnf("Waldur resource roles lookup failed for civil=%s outside login, failing the request: %s",
                     masked, decision.error());
-            case REFUSED -> LOGGER.errorf("Waldur refused the resource roles mapper (%s), adding no Waldur groups for civil=%s",
+            case REFUSED -> LOGGER.errorf("Waldur resource roles mapper failing closed (%s), adding no Waldur groups for civil=%s",
                     decision.error(), masked);
             case NO_GROUPS -> LOGGER.warnf("Waldur resource roles lookup failed for civil=%s, adding no Waldur groups: %s",
                     masked, decision.error());
@@ -681,14 +692,15 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
         String problem = configError(config);
         if (problem != null) {
             LOGGER.errorf("Waldur resource roles mapper misconfigured, no request sent: %s", problem);
-            return new Lookup(null, "configuration error: " + problem);
+            return Lookup.misconfiguration(problem);
         }
         String waldurUrl = config.get(API_URL_KEY).trim();
         List<String> offerings = parseOfferingUuids(config.get(OFFERING_UUIDS_KEY));
         String envName = valueOr(config.get(TOKEN_ENV_KEY), DEFAULT_TOKEN_ENV);
         String token = environment.apply(envName);
         if (isEmpty(token)) {
-            return new Lookup(null, "environment variable " + envName + " with the Waldur token is not set");
+            LOGGER.errorf("Waldur resource roles mapper misconfigured, no request sent: environment variable %s is not set", envName);
+            return Lookup.misconfiguration("environment variable " + envName + " with the Waldur token is not set");
         }
 
         String projectTemplate = valueOr(config.get(PROJECT_GROUP_TEMPLATE_KEY), DEFAULT_PROJECT_GROUP_TEMPLATE);
