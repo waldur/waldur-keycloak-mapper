@@ -11,6 +11,7 @@ import org.keycloak.models.KeycloakContext;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.ProtocolMapperModel;
 import org.keycloak.models.RealmModel;
+import org.keycloak.models.SingleUseObjectProvider;
 import org.keycloak.models.UserModel;
 import org.keycloak.models.UserSessionModel;
 import org.keycloak.protocol.oidc.OIDCLoginProtocol;
@@ -64,6 +65,7 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
     static final String PROJECT_GROUP_TEMPLATE_KEY = "template.waldur.project.group";
     static final String CLUSTER_GROUP_TEMPLATE_KEY = "template.waldur.cluster.group";
     static final String FAIL_ON_REFRESH_ERROR_KEY = "waldur.fail.on.refresh.error";
+    static final String CACHE_MAX_AGE_KEY = "waldur.cache.max.age.seconds";
 
     static final String DEFAULT_TOKEN_ENV = "WALDUR_MAPPER_TOKEN";
     static final String DEFAULT_IDP_ALIAS = "TARA";
@@ -150,6 +152,13 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
                 ProviderConfigProperty.BOOLEAN_TYPE,
                 true));
 
+        configProperties.add(new ProviderConfigProperty(
+                CACHE_MAX_AGE_KEY,
+                "Cache max age (seconds)",
+                "Keep the last successful Waldur answer per user for this long and serve it when Waldur cannot be asked, at login and on refresh. A role revoked shortly before an outage keeps working until the entry expires; access granted during the outage is not visible. 0 disables the cache.",
+                ProviderConfigProperty.STRING_TYPE,
+                "0"));
+
         OIDCAttributeMapperHelper.addTokenClaimNameConfig(configProperties);
         for (ProviderConfigProperty property : configProperties) {
             if (OIDCAttributeMapperHelper.TOKEN_CLAIM_NAME.equals(property.getName())) {
@@ -173,9 +182,109 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
         }
     }
 
+    /** Last successful answer kept in the cross-request store: groups and when Waldur gave them (epoch seconds). */
+    record CachedAnswer(List<String> groups, long at) {}
+
+    enum Outcome {
+        /** Waldur answered; emit its groups. */
+        FRESH,
+        /** Waldur failed; emit the cached groups. */
+        CACHED,
+        /** Waldur failed, nothing cached; emit no Waldur groups. */
+        NO_GROUPS,
+        /** Waldur failed during a refresh grant, nothing cached; fail the token request. */
+        FAIL
+    }
+
+    /**
+     * What to emit for one request and whether to (re)write the cache entry.
+     * {@code groups} is null for {@link Outcome#NO_GROUPS} and {@link Outcome#FAIL}.
+     */
+    record Decision(Outcome outcome, List<String> groups, boolean writeCache, long cacheAgeSeconds, String error) {}
+
     // ------------------------------------------------------------------
     // Pure helpers (unit-tested without a Keycloak runtime)
     // ------------------------------------------------------------------
+
+    /**
+     * Decide between Waldur's answer, the cached one, and failure.
+     *
+     * <p>A successful answer — including an empty one, so a revoke is not undone by a later outage —
+     * is written when it differs from the cached entry or the entry is older than a quarter of
+     * {@code maxAgeSeconds}, which bounds writes to a few per user per max-age instead of one per token.
+     * On failure a cached entry younger than {@code maxAgeSeconds} is served at login and on refresh alike.
+     */
+    static Decision decide(Lookup lookup, CachedAnswer cached, long now, long maxAgeSeconds,
+            boolean refreshGrant, boolean failOnRefreshError) {
+        boolean cacheEnabled = maxAgeSeconds > 0;
+        CachedAnswer usable = null;
+        long age = 0;
+        if (cacheEnabled && cached != null && cached.groups() != null) {
+            age = Math.max(0, now - cached.at());
+            if (age < maxAgeSeconds) {
+                usable = cached;
+            }
+        }
+        if (!lookup.failed()) {
+            boolean write = cacheEnabled
+                    && (usable == null || !usable.groups().equals(lookup.groups()) || age >= maxAgeSeconds / 4);
+            return new Decision(Outcome.FRESH, lookup.groups(), write, 0, null);
+        }
+        if (usable != null) {
+            return new Decision(Outcome.CACHED, usable.groups(), false, age, lookup.error());
+        }
+        if (refreshGrant && failOnRefreshError) {
+            return new Decision(Outcome.FAIL, null, false, 0, lookup.error());
+        }
+        return new Decision(Outcome.NO_GROUPS, null, false, 0, lookup.error());
+    }
+
+    static long parseMaxAge(String value) {
+        if (value == null || value.isBlank()) {
+            return 0;
+        }
+        try {
+            return Math.max(0, Long.parseLong(value.trim()));
+        } catch (NumberFormatException e) {
+            LOGGER.warnf("Invalid %s value, cache disabled", CACHE_MAX_AGE_KEY);
+            return 0;
+        }
+    }
+
+    static String storeKey(String realmId, String userId, String mapperId) {
+        return "waldur-resource-roles:" + realmId + ":" + userId + ":" + mapperId;
+    }
+
+    static Map<String, String> encodeCachedAnswer(List<String> groups, long at) {
+        Map<String, String> value = new HashMap<>();
+        try {
+            value.put("groups", JSON.writeValueAsString(groups));
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+        value.put("at", Long.toString(at));
+        return value;
+    }
+
+    /** Decode a stored entry, or null when it is missing or malformed. */
+    static CachedAnswer decodeCachedAnswer(Map<String, String> value) {
+        if (value == null || value.get("groups") == null || value.get("at") == null) {
+            return null;
+        }
+        try {
+            JsonNode node = JSON.readTree(value.get("groups"));
+            if (node == null || !node.isArray()) {
+                return null;
+            }
+            List<String> groups = new ArrayList<>();
+            for (JsonNode item : node) {
+                groups.add(item.asText());
+            }
+            return new CachedAnswer(Collections.unmodifiableList(groups), Long.parseLong(value.get("at")));
+        } catch (Exception e) {
+            return null;
+        }
+    }
 
     static String buildUserResourceRolesUrl(String waldurUrl, String offeringUuid, String civilNumber) {
         return waldurUrl
@@ -378,17 +487,16 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
 
         String mapperKey = mappingModel.getId() != null ? mappingModel.getId() : mappingModel.getName();
         String key = cacheKey(mapperKey, user.getId());
-        Lookup lookup = keycloakSession.getAttribute(key, Lookup.class);
-        if (lookup == null) {
-            lookup = lookup(config, keycloakSession, userSession.getRealm(), user);
-            keycloakSession.setAttribute(key, lookup);
+        Decision decision = keycloakSession.getAttribute(key, Decision.class);
+        if (decision == null) {
+            decision = resolve(config, keycloakSession, userSession.getRealm(), user, mapperKey);
+            keycloakSession.setAttribute(key, decision);
         }
 
-        if (lookup.failed()) {
-            if (isRefreshGrant(keycloakSession) && parseBoolean(config.get(FAIL_ON_REFRESH_ERROR_KEY), true)) {
-                throw new RuntimeException("Waldur resource roles lookup failed during token refresh: " + lookup.error());
-            }
-            LOGGER.warnf("Waldur resource roles lookup failed, adding no Waldur groups: %s", lookup.error());
+        if (decision.outcome() == Outcome.FAIL) {
+            throw new RuntimeException("Waldur resource roles lookup failed during token refresh: " + decision.error());
+        }
+        if (decision.outcome() == Outcome.NO_GROUPS) {
             return;
         }
 
@@ -396,10 +504,12 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
         if (isEmpty(claimName)) {
             claimName = DEFAULT_CLAIM_NAME;
         }
-        writeClaim(token, claimName, lookup.groups());
+        writeClaim(token, claimName, decision.groups());
     }
 
-    private Lookup lookup(Map<String, String> config, KeycloakSession session, RealmModel realm, UserModel user) {
+    /** Ask Waldur, consult the last-known answer, and act on the decision. Runs once per request. */
+    private Decision resolve(Map<String, String> config, KeycloakSession session, RealmModel realm, UserModel user,
+            String mapperKey) {
         String alias = valueOr(config.get(IDP_ALIAS_KEY), DEFAULT_IDP_ALIAS);
         String federatedUserId = null;
         FederatedIdentityModel link = session.users().getFederatedIdentity(realm, user, alias);
@@ -408,8 +518,50 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
         }
         String civilCode = resolveCivilCode(federatedUserId, user.getUsername());
         if (civilCode == null) {
-            return new Lookup(Collections.emptyList(), null);
+            return new Decision(Outcome.FRESH, Collections.emptyList(), false, 0, null);
         }
+        String masked = maskCivilCode(civilCode);
+
+        Lookup lookup = lookup(config, civilCode);
+        long maxAge = parseMaxAge(config.get(CACHE_MAX_AGE_KEY));
+
+        // The last-known answer lives in the SingleUseObjectProvider rather than a user attribute:
+        // a user attribute may be editable through the account console (and editing it would grant
+        // access) or wiped by an IdP FORCE sync, while this store is not user-editable, has a native
+        // TTL, and is shared across Keycloak nodes. The cost: it is lost when every node restarts.
+        SingleUseObjectProvider store = maxAge > 0 ? session.singleUseObjects() : null;
+        String storeKey = storeKey(realm.getId(), user.getId(), mapperKey);
+        CachedAnswer cached = null;
+        if (store != null) {
+            try {
+                cached = decodeCachedAnswer(store.get(storeKey));
+            } catch (RuntimeException e) {
+                LOGGER.warnf("Could not read cached Waldur groups: %s", e.getMessage());
+            }
+        }
+
+        long now = System.currentTimeMillis() / 1000;
+        Decision decision = decide(lookup, cached, now, maxAge,
+                isRefreshGrant(session), parseBoolean(config.get(FAIL_ON_REFRESH_ERROR_KEY), true));
+
+        if (decision.writeCache()) {
+            try {
+                store.put(storeKey, maxAge, encodeCachedAnswer(decision.groups(), now));
+            } catch (RuntimeException e) {
+                LOGGER.warnf("Could not cache Waldur groups: %s", e.getMessage());
+            }
+        }
+        switch (decision.outcome()) {
+            case CACHED -> LOGGER.infof("Waldur unavailable (%s), serving cached groups for civil=%s, age %ds, groups=%d",
+                    decision.error(), masked, decision.cacheAgeSeconds(), decision.groups().size());
+            case NO_GROUPS -> LOGGER.warnf("Waldur resource roles lookup failed for civil=%s, adding no Waldur groups: %s",
+                    masked, decision.error());
+            default -> { }
+        }
+        return decision;
+    }
+
+    private Lookup lookup(Map<String, String> config, String civilCode) {
 
         String waldurUrl = config.get(API_URL_KEY);
         List<String> offerings = parseOfferingUuids(config.get(OFFERING_UUIDS_KEY));
@@ -535,6 +687,7 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
         config.put(PROJECT_GROUP_TEMPLATE_KEY, DEFAULT_PROJECT_GROUP_TEMPLATE);
         config.put(CLUSTER_GROUP_TEMPLATE_KEY, DEFAULT_CLUSTER_GROUP_TEMPLATE);
         config.put(FAIL_ON_REFRESH_ERROR_KEY, "true");
+        config.put(CACHE_MAX_AGE_KEY, "0");
         config.put(OIDCAttributeMapperHelper.TOKEN_CLAIM_NAME, claimName);
         config.put(OIDCAttributeMapperHelper.INCLUDE_IN_ACCESS_TOKEN, Boolean.toString(accessToken));
         config.put(OIDCAttributeMapperHelper.INCLUDE_IN_ID_TOKEN, Boolean.toString(idToken));

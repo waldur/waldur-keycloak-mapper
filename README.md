@@ -101,6 +101,7 @@ and concatenates the results. `resource` entries are rendered with the cluster g
 | Project group template     | `template.waldur.project.group`  | `c_${cluster_id}_${rp_uuid}_${role_name}`  | Group name for a resource-project role. |
 | Cluster group template     | `template.waldur.cluster.group`  | `c_${cluster_id}_cluster_${role_name}`     | Group name for a resource (cluster) role. |
 | Fail on refresh error      | `waldur.fail.on.refresh.error`   | on                                         | See *Failure semantics* below. |
+| Cache max age (seconds)    | `waldur.cache.max.age.seconds`   | `0` (disabled)                             | Keep the last successful answer per user this long and serve it while Waldur is unreachable. See *Last-known answer cache*. |
 | Token Claim Name           | `claim.name`                     | `roles`                                    | Claim to merge the group names into. |
 | Add to ID token / access token / userinfo / … | standard | | Standard Keycloak include-in-token switches. |
 
@@ -121,8 +122,15 @@ An entry is skipped when a variable its template uses is empty (e.g. a cluster w
 
 **Failure semantics.** A 403/404/5xx answer, a timeout (2 s connect, 5 s request), a non-list body, or a missing token is an error; an unknown civil number (`[]`) is not.
 
-- During a `refresh_token` grant with *Fail on refresh error* on, the mapper throws and the token request fails. Rancher refreshes groups by using its stored refresh token, verifying the access token, and then calling userinfo; when that fails it keeps the user's last-known groups, which is safer than replacing them with none during a Waldur outage.
+- If the last-known answer cache is on and holds an entry for the user, its groups are served instead, at login and on refresh alike, and nothing fails (see below).
+- Otherwise, during a `refresh_token` grant with *Fail on refresh error* on, the mapper throws and the token request fails. Rancher refreshes groups by using its stored refresh token, verifying the access token, and then calling userinfo; when that fails it keeps the user's last-known groups, which is safer than replacing them with none during a Waldur outage.
 - In every other case (interactive login, userinfo, or the switch off) the mapper logs a warning and adds no Waldur groups; the rest of the token is issued normally.
+
+**Last-known answer cache.** With `Cache max age (seconds)` above 0, every successful Waldur answer is kept per realm, user and mapper (key `waldur-resource-roles:<realmId>:<userId>:<mapperId>`, value: the group list and the time of the answer) with a lifespan of the max age. An empty answer is stored too, so a revoke followed by an outage does not bring access back. To avoid a write per token, an entry is rewritten only when the groups changed or it is older than a quarter of the max age. When Waldur cannot be asked and an entry exists, its groups are served and an INFO line records the masked civil number and the entry's age.
+
+The entry lives in Keycloak's single-use object store (`session.singleUseObjects()`), not in a user attribute. A user attribute may be editable through the account console, where editing it would grant access, and an identity provider with FORCE sync can wipe it. The store is not user-editable, expires entries natively, and is shared across Keycloak nodes. The cost is that it is lost when every Keycloak node restarts at once.
+
+Trade-off during an outage: a role revoked within the last *max age* before the outage keeps working until the entry expires, and access granted during the outage is not visible until Waldur answers again. Choose the max age as the longest window of stale access you accept.
 
 The lookup runs once per Keycloak request and is cached on the session, so the ID token, access token, and userinfo of one request share one Waldur call per offering. Each call logs one INFO line with the offering, the masked civil number (`EE38…01`), the HTTP status, and the group count.
 
