@@ -25,7 +25,7 @@ class ResourceRolesCacheDecisionTest {
 
     @Test
     void success_withoutCache_writesEntry() {
-        Decision d = decide(OK, null, NOW, MAX_AGE, false, true);
+        Decision d = decide(OK, null, NOW, MAX_AGE, true, true);
         assertEquals(Outcome.FRESH, d.outcome());
         assertEquals(List.of("g1", "g2"), d.groups());
         assertTrue(d.writeCache());
@@ -65,8 +65,8 @@ class ResourceRolesCacheDecisionTest {
     @Test
     void error_withCache_servesCachedAtLoginAndRefresh() {
         CachedAnswer cached = new CachedAnswer(List.of("g1"), NOW - 120);
-        for (boolean refresh : new boolean[] {false, true}) {
-            Decision d = decide(ERROR, cached, NOW, MAX_AGE, refresh, true);
+        for (boolean login : new boolean[] {false, true}) {
+            Decision d = decide(ERROR, cached, NOW, MAX_AGE, login, true);
             assertEquals(Outcome.CACHED, d.outcome());
             assertEquals(List.of("g1"), d.groups());
             assertEquals(120, d.cacheAgeSeconds());
@@ -77,15 +77,15 @@ class ResourceRolesCacheDecisionTest {
     @Test
     void error_withExpiredCache_fallsBackToCurrentBehaviour() {
         CachedAnswer stale = new CachedAnswer(List.of("g1"), NOW - MAX_AGE);
-        assertEquals(Outcome.FAIL, decide(ERROR, stale, NOW, MAX_AGE, true, true).outcome());
-        assertEquals(Outcome.NO_GROUPS, decide(ERROR, stale, NOW, MAX_AGE, false, true).outcome());
+        assertEquals(Outcome.FAIL, decide(ERROR, stale, NOW, MAX_AGE, false, true).outcome());
+        assertEquals(Outcome.NO_GROUPS, decide(ERROR, stale, NOW, MAX_AGE, true, true).outcome());
     }
 
     @Test
     void error_withoutCache() {
-        assertEquals(Outcome.FAIL, decide(ERROR, null, NOW, MAX_AGE, true, true).outcome());
-        assertEquals(Outcome.NO_GROUPS, decide(ERROR, null, NOW, MAX_AGE, true, false).outcome());
-        Decision d = decide(ERROR, null, NOW, MAX_AGE, false, true);
+        assertEquals(Outcome.FAIL, decide(ERROR, null, NOW, MAX_AGE, false, true).outcome());
+        assertEquals(Outcome.NO_GROUPS, decide(ERROR, null, NOW, MAX_AGE, false, false).outcome());
+        Decision d = decide(ERROR, null, NOW, MAX_AGE, true, true);
         assertEquals(Outcome.NO_GROUPS, d.outcome());
         assertNull(d.groups());
     }
@@ -94,8 +94,32 @@ class ResourceRolesCacheDecisionTest {
     void cacheDisabled_neverWritesNorServes() {
         CachedAnswer cached = new CachedAnswer(List.of("g1"), NOW - 1);
         assertFalse(decide(OK, null, NOW, 0, false, true).writeCache());
-        assertEquals(Outcome.FAIL, decide(ERROR, cached, NOW, 0, true, true).outcome());
-        assertEquals(Outcome.NO_GROUPS, decide(ERROR, cached, NOW, 0, false, true).outcome());
+        assertEquals(Outcome.FAIL, decide(ERROR, cached, NOW, 0, false, true).outcome());
+        assertEquals(Outcome.NO_GROUPS, decide(ERROR, cached, NOW, 0, true, true).outcome());
+    }
+
+    @Test
+    void userinfoAndRefreshAreNonLogin_authorizationCodeIsLogin() {
+        String base = "/realms/lab/protocol/openid-connect/";
+        assertFalse(WaldurOIDCResourceRolesMapper.isLoginRequest(base + "userinfo", null));
+        assertFalse(WaldurOIDCResourceRolesMapper.isLoginRequest(base + "userinfo/", null));
+        // POSTed userinfo with a stray grant_type is still userinfo
+        assertFalse(WaldurOIDCResourceRolesMapper.isLoginRequest(base + "userinfo", "authorization_code"));
+        assertFalse(WaldurOIDCResourceRolesMapper.isLoginRequest(base + "token", "refresh_token"));
+        assertFalse(WaldurOIDCResourceRolesMapper.isLoginRequest(base + "token", "password"));
+        assertFalse(WaldurOIDCResourceRolesMapper.isLoginRequest(null, null));
+        assertTrue(WaldurOIDCResourceRolesMapper.isLoginRequest(base + "token", "authorization_code"));
+        assertTrue(WaldurOIDCResourceRolesMapper.isLoginRequest(base + "auth", null));
+        assertTrue(WaldurOIDCResourceRolesMapper.isLoginRequest("/realms/lab/login-actions/authenticate", null));
+    }
+
+    @Test
+    void userinfoDuringOutage_failsWithoutCache_servesCacheWithIt() {
+        boolean login = WaldurOIDCResourceRolesMapper.isLoginRequest("/realms/lab/protocol/openid-connect/userinfo", null);
+        assertEquals(Outcome.FAIL, decide(ERROR, null, NOW, 0, login, true).outcome());
+        Decision cached = decide(ERROR, new CachedAnswer(List.of("g1"), NOW - 5), NOW, MAX_AGE, login, true);
+        assertEquals(Outcome.CACHED, cached.outcome());
+        assertEquals(List.of("g1"), cached.groups());
     }
 
     @Test

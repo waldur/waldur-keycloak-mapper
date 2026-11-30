@@ -100,7 +100,7 @@ and concatenates the results. `resource` entries are rendered with the cluster g
 | Identity provider alias    | `idp.alias.value`                | `TARA`                                     | Identity provider whose federated identity link holds the civil number. |
 | Project group template     | `template.waldur.project.group`  | `c_${cluster_id}_${rp_uuid}_${role_name}`  | Group name for a resource-project role. |
 | Cluster group template     | `template.waldur.cluster.group`  | `c_${cluster_id}_cluster_${role_name}`     | Group name for a resource (cluster) role. |
-| Fail on refresh error      | `waldur.fail.on.refresh.error`   | on                                         | See *Failure semantics* below. |
+| Fail on non-login error    | `waldur.fail.on.refresh.error`   | on                                         | See *Failure semantics* below. The key keeps its old name for compatibility. |
 | Cache max age (seconds)    | `waldur.cache.max.age.seconds`   | `0` (disabled)                             | Keep the last successful answer per user this long and serve it while Waldur is unreachable. See *Last-known answer cache*. |
 | Token Claim Name           | `claim.name`                     | `roles`                                    | Claim to merge the group names into. |
 | Add to ID token / access token / userinfo / … | standard | | Standard Keycloak include-in-token switches. |
@@ -122,9 +122,9 @@ An entry is skipped when a variable its template uses is empty (e.g. a cluster w
 
 **Failure semantics.** A 403/404/5xx answer, a timeout (2 s connect, 5 s request), a non-list body, or a missing token is an error; an unknown civil number (`[]`) is not.
 
-- If the last-known answer cache is on and holds an entry for the user, its groups are served instead, at login and on refresh alike, and nothing fails (see below).
-- Otherwise, during a `refresh_token` grant with *Fail on refresh error* on, the mapper throws and the token request fails. Rancher refreshes groups by using its stored refresh token, verifying the access token, and then calling userinfo; when that fails it keeps the user's last-known groups, which is safer than replacing them with none during a Waldur outage.
-- In every other case (interactive login, userinfo, or the switch off) the mapper logs a warning and adds no Waldur groups; the rest of the token is issued normally.
+- If the last-known answer cache is on and holds an entry for the user, its groups are served instead for every kind of request, and nothing fails (see below).
+- Otherwise, with *Fail on non-login error* on, every request except the interactive login fails with HTTP 503 `temporarily_unavailable`: `refresh_token` grants, userinfo calls (`…/protocol/openid-connect/userinfo`, GET or POST), and any other grant or unrecognised request. Only an `authorization_code` grant, or a token issued directly from the browser flow (authorization endpoint or `login-actions`), counts as login. Rancher refetches groups either through a refresh grant or, while its stored access token is still valid, by calling userinfo with it alone; userinfo claims override the token's, so answering userinfo without the Waldur groups would drop the user's access. When the request fails instead, Rancher keeps the last-known groups.
+- In every other case (the interactive login, or the switch off) the mapper logs a warning and adds no Waldur groups; the rest of the token is issued normally.
 
 **Last-known answer cache.** With `Cache max age (seconds)` above 0, every successful Waldur answer is kept per realm, user and mapper (key `waldur-resource-roles:<realmId>:<userId>:<mapperId>`, value: the group list and the time of the answer) with a lifespan of the max age. An empty answer is stored too, so a revoke followed by an outage does not bring access back. To avoid a write per token, an entry is rewritten only when the groups changed or it is older than a quarter of the max age. When Waldur cannot be asked and an entry exists, its groups are served and an INFO line records the masked civil number and the entry's age.
 

@@ -22,8 +22,10 @@ import org.keycloak.protocol.oidc.mappers.OIDCIDTokenMapper;
 import org.keycloak.protocol.oidc.mappers.UserInfoTokenMapper;
 import org.keycloak.provider.ProviderConfigProperty;
 import org.keycloak.representations.IDToken;
+import org.keycloak.services.ErrorResponseException;
 
 import jakarta.ws.rs.core.MultivaluedMap;
+import jakarta.ws.rs.core.Response;
 
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -147,8 +149,8 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
                 DEFAULT_CLUSTER_GROUP_TEMPLATE));
         configProperties.add(new ProviderConfigProperty(
                 FAIL_ON_REFRESH_ERROR_KEY,
-                "Fail on refresh error",
-                "When Waldur cannot be asked during a refresh_token grant, fail the token request so the client (Rancher) keeps its last-known groups instead of receiving an empty list.",
+                "Fail on non-login error",
+                "When Waldur cannot be asked (and no cached answer exists), fail every request except the interactive login (authorization_code grant or the authorization endpoint) with HTTP 503: refresh_token grants, userinfo calls and the rest. The client (Rancher) then keeps its last-known groups instead of receiving an empty list.",
                 ProviderConfigProperty.BOOLEAN_TYPE,
                 true));
 
@@ -192,7 +194,7 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
         CACHED,
         /** Waldur failed, nothing cached; emit no Waldur groups. */
         NO_GROUPS,
-        /** Waldur failed during a refresh grant, nothing cached; fail the token request. */
+        /** Waldur failed outside the interactive login, nothing cached; fail the request. */
         FAIL
     }
 
@@ -212,10 +214,13 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
      * <p>A successful answer — including an empty one, so a revoke is not undone by a later outage —
      * is written when it differs from the cached entry or the entry is older than a quarter of
      * {@code maxAgeSeconds}, which bounds writes to a few per user per max-age instead of one per token.
-     * On failure a cached entry younger than {@code maxAgeSeconds} is served at login and on refresh alike.
+     * On failure a cached entry younger than {@code maxAgeSeconds} is served for every kind of request.
+     * Without one, a non-login request (refresh grant, userinfo, ...) fails when {@code failOnNonLoginError}
+     * is set: answering it without the Waldur groups would make Rancher drop them, while an error makes it
+     * keep the last-known ones. Only the interactive login gets a token without Waldur groups.
      */
     static Decision decide(Lookup lookup, CachedAnswer cached, long now, long maxAgeSeconds,
-            boolean refreshGrant, boolean failOnRefreshError) {
+            boolean loginRequest, boolean failOnNonLoginError) {
         boolean cacheEnabled = maxAgeSeconds > 0;
         CachedAnswer usable = null;
         long age = 0;
@@ -233,7 +238,7 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
         if (usable != null) {
             return new Decision(Outcome.CACHED, usable.groups(), false, age, lookup.error());
         }
-        if (refreshGrant && failOnRefreshError) {
+        if (!loginRequest && failOnNonLoginError) {
             return new Decision(Outcome.FAIL, null, false, 0, lookup.error());
         }
         return new Decision(Outcome.NO_GROUPS, null, false, 0, lookup.error());
@@ -494,7 +499,10 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
         }
 
         if (decision.outcome() == Outcome.FAIL) {
-            throw new RuntimeException("Waldur resource roles lookup failed during token refresh: " + decision.error());
+            // A plain RuntimeException would also fail the request (500), but this gives the client a
+            // proper OAuth error body with 503, from the token endpoint and the userinfo endpoint alike.
+            throw new ErrorResponseException("temporarily_unavailable",
+                    "Waldur resource roles are temporarily unavailable", Response.Status.SERVICE_UNAVAILABLE);
         }
         if (decision.outcome() == Outcome.NO_GROUPS) {
             return;
@@ -542,7 +550,7 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
 
         long now = System.currentTimeMillis() / 1000;
         Decision decision = decide(lookup, cached, now, maxAge,
-                isRefreshGrant(session), parseBoolean(config.get(FAIL_ON_REFRESH_ERROR_KEY), true));
+                isLoginRequest(session), parseBoolean(config.get(FAIL_ON_REFRESH_ERROR_KEY), true));
 
         if (decision.writeCache()) {
             try {
@@ -554,6 +562,8 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
         switch (decision.outcome()) {
             case CACHED -> LOGGER.infof("Waldur unavailable (%s), serving cached groups for civil=%s, age %ds, groups=%d",
                     decision.error(), masked, decision.cacheAgeSeconds(), decision.groups().size());
+            case FAIL -> LOGGER.warnf("Waldur resource roles lookup failed for civil=%s outside login, failing the request: %s",
+                    masked, decision.error());
             case NO_GROUPS -> LOGGER.warnf("Waldur resource roles lookup failed for civil=%s, adding no Waldur groups: %s",
                     masked, decision.error());
             default -> { }
@@ -631,21 +641,51 @@ public class WaldurOIDCResourceRolesMapper extends AbstractOIDCProtocolMapper
         node.put(leaf, mergeClaim(node.get(leaf), groups));
     }
 
-    static boolean isRefreshGrant(KeycloakSession session) {
-        try {
-            KeycloakContext context = session.getContext();
-            if (context == null) {
-                return false;
-            }
-            HttpRequest request = context.getHttpRequest();
-            if (request == null) {
-                return false;
-            }
-            MultivaluedMap<String, String> form = request.getDecodedFormParameters();
-            return form != null && "refresh_token".equals(form.getFirst("grant_type"));
-        } catch (RuntimeException e) {
+    /**
+     * Whether the request is the interactive login: an authorization_code grant at the token endpoint,
+     * or a token issued straight from the browser flow (implicit/hybrid, at the authorization endpoint
+     * or a login-actions step). Everything else — refresh_token grants, userinfo, introspection, other
+     * grants, unknown requests — is not, so an unknown request fails closed rather than dropping groups.
+     */
+    static boolean isLoginRequest(String path, String grantType) {
+        String p = path == null ? "" : path;
+        while (p.endsWith("/")) {
+            p = p.substring(0, p.length() - 1);
+        }
+        if (p.endsWith("/protocol/openid-connect/userinfo")) {
             return false;
         }
+        if ("authorization_code".equals(grantType)) {
+            return true;
+        }
+        return grantType == null
+                && (p.endsWith("/protocol/openid-connect/auth") || p.contains("/login-actions/"));
+    }
+
+    static boolean isLoginRequest(KeycloakSession session) {
+        String path = null;
+        String grantType = null;
+        try {
+            KeycloakContext context = session.getContext();
+            if (context != null) {
+                if (context.getUri() != null) {
+                    path = context.getUri().getPath();
+                }
+                HttpRequest request = context.getHttpRequest();
+                if (request != null) {
+                    if (path == null && request.getUri() != null) {
+                        path = request.getUri().getPath();
+                    }
+                    MultivaluedMap<String, String> form = request.getDecodedFormParameters();
+                    if (form != null) {
+                        grantType = form.getFirst("grant_type");
+                    }
+                }
+            }
+        } catch (RuntimeException e) {
+            // Unknown request shape: treat as non-login (fail closed for group drops).
+        }
+        return isLoginRequest(path, grantType);
     }
 
     private static String text(JsonNode node, String field) {
