@@ -25,12 +25,13 @@ All classes live in package `org.waldur.keycloak.mapper`.
 - **`WaldurOIDCMinIOMapper`** — emits a comma-separated list of `scope_uuid`s as a custom claim, intended for MinIO policy mapping. Supports `customer` and `project` scope types.
 - **`WaldurOIDCOfferingAccessMapper`** — checks per-user offering access against Waldur and **mutates Keycloak state** during token issuance: joins/leaves a configured group, grants/revokes a configured role. The mapper has no TLS-validation flag; it always uses strict TLS.
 - **`WaldurOIDCOfferingUserUsernameMapper`** — emits the per-offering preferred username from Waldur as a custom claim.
+- **`WaldurOIDCResourceRolesMapper`** — asks `user_resource_roles` per offering by civil number, renders Rancher group names with templates that must stay byte-identical to the `rancher-kc-crd` site agent's `render_group_name` (Python `string.Template.safe_substitute`), and merges them into a list claim (`roles`). Token comes from an env var, never mapper config. Caches the lookup on the `KeycloakSession` per request; on a Waldur error during a `refresh_token` grant it throws so Rancher keeps its last-known groups.
 
-All three are registered via `src/main/resources/META-INF/services/org.keycloak.protocol.ProtocolMapper` (fully-qualified class names).
+All four are registered via `src/main/resources/META-INF/services/org.keycloak.protocol.ProtocolMapper` (fully-qualified class names).
 
 ### Shared HTTP client
 
-`WaldurHttpClient` (package-private) wraps the JDK `HttpClient` with: 5s connect / 15s request timeouts, optional trust-all SSL context (for the TLS-validation toggle), and the `Authorization: Token <token>` header. Each mapper constructs one and calls `.get(url)`.
+`WaldurHttpClient` (package-private) wraps the JDK `HttpClient` with: 5s connect / 15s request timeouts (an overload takes shorter ones; the resource roles mapper uses 2s / 5s), optional trust-all SSL context (for the TLS-validation toggle), and the `Authorization: Token <token>` header. Each mapper constructs one and calls `.get(url)`.
 
 ### DTOs
 
@@ -40,8 +41,8 @@ All three are registered via `src/main/resources/META-INF/services/org.keycloak.
 
 ## Tests
 
-- **Unit tests** under `src/test/java/org/waldur/keycloak/mapper/UrlBuildingTest.java` — verify URL construction and special-character encoding for each endpoint. Run via `mvn test`.
-- **Integration test** at `src/test/java/KeycloakProviderIT.java` — boots a Keycloak container with the freshly-built shaded JAR mounted as a provider, queries `/admin/serverinfo`, asserts all three mappers register. Runs via `mvn verify`. Auto-skips when Docker isn't available (`@Testcontainers(disabledWithoutDocker = true)`).
+- **Unit tests** under `src/test/java/org/waldur/keycloak/mapper/` — `UrlBuildingTest` verifies URL construction and encoding for each endpoint; `ResourceRolesMapperTest` covers template parity with the agent, JSON parsing, claim merging and civil-code masking. Run via `mvn test`.
+- **Integration test** at `src/test/java/KeycloakProviderIT.java` — boots a Keycloak container with the freshly-built shaded JAR mounted as a provider, queries `/admin/serverinfo`, asserts all four mappers register. Runs via `mvn verify`. Auto-skips when Docker isn't available (`@Testcontainers(disabledWithoutDocker = true)`).
 
 The IT image registry is configurable via the `docker.registry.prefix` Maven property (default: `registry.hpc.ut.ee/mirror/`, the same mirror used elsewhere in the Waldur stack).
 

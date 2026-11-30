@@ -9,8 +9,9 @@ Custom Keycloak OIDC protocol mappers that integrate with [Waldur](https://waldu
 | `Waldur preferred username mapper` | Adds the per-offering preferred username from Waldur as a custom claim.                              |
 | `Waldur offering access mapper`    | Checks per-user offering access in Waldur and **mutates** Keycloak group/role membership accordingly. |
 | `Waldur MinIO mapper`              | Adds a comma-separated list of customer or project UUIDs as a claim, intended for MinIO policy mapping. |
+| `Waldur resource roles mapper`     | Adds group names for the user's Waldur resource and resource-project roles to a list claim, intended for Rancher. |
 
-All three mappers register under the standard `Token mapper` category in the Keycloak admin UI (Clients → *your client* → Client scopes → Mappers).
+All four mappers register under the standard `Token mapper` category in the Keycloak admin UI (Clients → *your client* → Client scopes → Mappers).
 
 ## Mappers
 
@@ -73,6 +74,58 @@ Aggregates the user's Waldur permissions at customer or project scope and emits 
 }
 ```
 
+### Waldur resource roles mapper
+
+At token time, asks Waldur which resource (cluster) and resource-project roles the user holds in one or more offerings, renders each into a group name, and merges the names into a list claim on the ID token, access token, and userinfo response. Nothing in Keycloak is mutated: the groups exist only in the issued tokens.
+
+The user is identified by civil number: the `userId` of their federated identity link for the configured identity provider (`TARA` by default), or, when there is no such link, their username in upper case. A user with neither gets no Waldur groups.
+
+For each offering it calls
+
+```
+GET {Waldur API URL}marketplace-provider-offerings/{offering_uuid}/user_resource_roles/?civil_number={civil number}
+Authorization: Token <token>
+```
+
+and concatenates the results. `resource` entries are rendered with the cluster group template, `resource_project` entries with the project group template.
+
+**Configuration**
+
+| Parameter                  | Config key                       | Default                                    | Description |
+| -------------------------- | -------------------------------- | ------------------------------------------ | ----------- |
+| Waldur API URL             | `url.waldur.api.value`           |                                            | Base URL with trailing slash. |
+| Waldur Offering UUIDs      | `uuids.waldur.offerings.value`   |                                            | Comma-separated; each offering is queried and the groups concatenated. |
+| Token environment variable | `token.waldur.env.value`         | `WALDUR_MAPPER_TOKEN`                      | Name of the environment variable of the Keycloak process holding the Waldur API token. |
+| TLS validation enabled     | `tls.waldur.validate`            | on                                         | When off, disables both hostname and certificate-chain verification. |
+| Identity provider alias    | `idp.alias.value`                | `TARA`                                     | Identity provider whose federated identity link holds the civil number. |
+| Project group template     | `template.waldur.project.group`  | `c_${cluster_id}_${rp_uuid}_${role_name}`  | Group name for a resource-project role. |
+| Cluster group template     | `template.waldur.cluster.group`  | `c_${cluster_id}_cluster_${role_name}`     | Group name for a resource (cluster) role. |
+| Fail on refresh error      | `waldur.fail.on.refresh.error`   | on                                         | See *Failure semantics* below. |
+| Token Claim Name           | `claim.name`                     | `roles`                                    | Claim to merge the group names into. |
+| Add to ID token / access token / userinfo / … | standard | | Standard Keycloak include-in-token switches. |
+
+**The token is never stored in the mapper configuration.** It is read from the environment variable named above at token time, so set it on the Keycloak process (e.g. `WALDUR_MAPPER_TOKEN` in the container environment). An unset variable counts as a Waldur error.
+
+**Templates** use Python `string.Template` syntax and render byte-identically to the `rancher-kc-crd` site agent's `group_name_template` and `cluster_group_name_template`; keep the two in sync. Variables:
+
+| Variable           | Value |
+| ------------------ | ----- |
+| `${cluster_id}`    | `resource_backend_id` (the Rancher cluster ID). |
+| `${rp_uuid}`       | `resource_project_uuid`, 32 hex characters. |
+| `${rp_uuid_short}` | First 8 hex characters of `rp_uuid`. |
+| `${role_name}`     | Waldur role name, case preserved (no lowercasing, as in the agent). |
+
+An entry is skipped when a variable its template uses is empty (e.g. a cluster with no backend ID yet), when the template uses a variable the agent knows but this endpoint does not return (`${customer_slug}`, `${project_slug}`, `${resource_slug}`, `${project_name}`), or when the name would exceed Keycloak's 255-character group-name limit.
+
+**Rancher.** Rancher's Keycloak OIDC provider turns every entry of a top-level `roles` claim (in the ID token, access token, or userinfo, with userinfo winning) into a `keycloakoidc_group://<name>` principal. Keep the claim name `roles` and enable the mapper for the ID token, access token, and userinfo. Existing values of the claim are kept; Waldur groups are appended and duplicates removed. When the lookup succeeds with no roles, the claim is still written (possibly as an empty list), so a user who lost every role loses the groups too.
+
+**Failure semantics.** A 403/404/5xx answer, a timeout (2 s connect, 5 s request), a non-list body, or a missing token is an error; an unknown civil number (`[]`) is not.
+
+- During a `refresh_token` grant with *Fail on refresh error* on, the mapper throws and the token request fails. Rancher refreshes groups by using its stored refresh token, verifying the access token, and then calling userinfo; when that fails it keeps the user's last-known groups, which is safer than replacing them with none during a Waldur outage.
+- In every other case (interactive login, userinfo, or the switch off) the mapper logs a warning and adds no Waldur groups; the rest of the token is issued normally.
+
+The lookup runs once per Keycloak request and is cached on the session, so the ID token, access token, and userinfo of one request share one Waldur call per offering. Each call logs one INFO line with the offering, the masked civil number (`EE38…01`), the HTTP status, and the group count.
+
 ## Building from source
 
 ### Prerequisites
@@ -94,7 +147,7 @@ The shaded JAR lands at `target/waldur-keycloak-mapper-<version>.jar`. Locally, 
 ### Tests
 
 - **Unit tests** under `src/test/java/...` — verify URL construction and special-character encoding.
-- **Integration test** (`KeycloakProviderIT`) — boots a Keycloak container with the freshly-built JAR mounted as a provider and asserts that all three mappers register. Auto-skips when Docker isn't available. The image registry can be overridden with `-Ddocker.registry.prefix=` (default mirrors via `registry.hpc.ut.ee/mirror/`).
+- **Integration test** (`KeycloakProviderIT`) — boots a Keycloak container with the freshly-built JAR mounted as a provider and asserts that all four mappers register. Auto-skips when Docker isn't available. The image registry can be overridden with `-Ddocker.registry.prefix=` (default mirrors via `registry.hpc.ut.ee/mirror/`).
 
 ## Installation in Keycloak
 
@@ -117,7 +170,7 @@ The shaded JAR lands at `target/waldur-keycloak-mapper-<version>.jar`. Locally, 
 
 3. Restart Keycloak so the SPI loader picks up the new provider.
 
-4. In the admin console, configure the mappers under **Clients → _your client_ → Client scopes → _scope_ → Mappers → Add mapper → By configuration**. Pick one of the three display names listed at the top of this README.
+4. In the admin console, configure the mappers under **Clients → _your client_ → Client scopes → _scope_ → Mappers → Add mapper → By configuration**. Pick one of the display names listed at the top of this README.
 
 ## Compatibility
 

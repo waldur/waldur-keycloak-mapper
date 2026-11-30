@@ -1,5 +1,6 @@
 package org.waldur.keycloak.mapper;
 
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -28,10 +29,17 @@ final class WaldurHttpClient {
 
     private final HttpClient client;
     private final String token;
+    private final Duration requestTimeout;
 
     WaldurHttpClient(String token, boolean tlsValidationEnabled) {
-        this.client = build(tlsValidationEnabled);
+        this(token, tlsValidationEnabled, CONNECT_TIMEOUT, REQUEST_TIMEOUT);
+    }
+
+    /** Overload for mappers on a latency-sensitive path that need shorter timeouts than the defaults. */
+    WaldurHttpClient(String token, boolean tlsValidationEnabled, Duration connectTimeout, Duration requestTimeout) {
+        this.client = build(tlsValidationEnabled, connectTimeout);
         this.token = token;
+        this.requestTimeout = requestTimeout;
     }
 
     /** Convenience overload for callers that don't need to flip TLS validation. */
@@ -48,7 +56,7 @@ final class WaldurHttpClient {
         try {
             HttpRequest request = HttpRequest.newBuilder()
                     .uri(new URI(url))
-                    .timeout(REQUEST_TIMEOUT)
+                    .timeout(requestTimeout)
                     .GET()
                     .setHeader("Authorization", "Token " + token)
                     .build();
@@ -65,8 +73,28 @@ final class WaldurHttpClient {
         }
     }
 
-    private static HttpClient build(boolean tlsValidationEnabled) {
-        HttpClient.Builder builder = HttpClient.newBuilder().connectTimeout(CONNECT_TIMEOUT);
+    /** Status code and body of a completed request. */
+    record Response(int statusCode, String body) {}
+
+    /**
+     * GET the URL and return status and body whatever the status. Unlike {@link #get(String)}, transport
+     * failures (timeouts, refused connections, TLS errors) are thrown, so a caller can tell an unreachable
+     * Waldur from an empty answer. Nothing is logged here: the URL may carry personal data.
+     */
+    Response fetch(String url) throws IOException, InterruptedException {
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create(url))
+                .timeout(requestTimeout)
+                .GET()
+                .setHeader("Authorization", "Token " + token)
+                .setHeader("Accept", "application/json")
+                .build();
+        HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
+        return new Response(response.statusCode(), response.body());
+    }
+
+    private static HttpClient build(boolean tlsValidationEnabled, Duration connectTimeout) {
+        HttpClient.Builder builder = HttpClient.newBuilder().connectTimeout(connectTimeout);
         if (tlsValidationEnabled) {
             return builder.build();
         }
