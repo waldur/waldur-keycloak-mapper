@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.4.1 - 2026-11-30
+
+### Highlights
+
+This security release builds the mapper against Keycloak 26.7.5. Keycloak 26.7.1 and earlier are affected by a critical unauthenticated account-takeover advisory (GHSA-4gv3-mc9p-5wqc), so operators should run Keycloak 26.7.2 or newer. The README has also been rewritten to match how the plugin behaves today. It covers Java 17 and Keycloak 26 requirements, a corrected Docker Compose example, and the configuration gotchas operators should know before deploying.
+
+### Improvements
+
+- Rewrote the README with correct Java 17 and Keycloak 26 requirements, a fixed Docker Compose example (bind-mount syntax and current image), the display names of the three registered mappers, and a compatibility table.
+- The README now documents operational gotchas: the trailing slash required on the Waldur API URL, the offering-access mapper's strict-TLS-only behaviour, group path semantics, and the group/role side effects during token issuance.
+- Removed broken relative links from the README.
+- Renamed the licence file to `LICENSE.md` and updated the copyright to 2025-2026 OpenNode OÜ.
+
+### Security
+
+- Bumped Keycloak to 26.7.5 (via 26.7.1) to fix GHSA-4gv3-mc9p-5wqc (CVSS 9.1, unauthenticated account takeover through a reset-credentials flow bypass, fixed upstream in 26.7.2). `keycloak-services` is a `provided` dependency, so deployments are protected only once the Keycloak server itself is upgraded.
+- Removed the `GHSA-794g-x443-36f7` OSV suppression after upstream corrected the advisory's version range. No dependency-scan suppressions remain.
+
+### Statistics
+
+> 5 commits, 5 files changed (+190/−150 lines)
+
+---
+
 ## 1.4.0 - 2026-04-26
 
 ### Highlights
